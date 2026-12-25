@@ -42,6 +42,42 @@ import {
   isAuthorizedAdminUser 
 } from '../lib/supabase';
 import type { User } from '@supabase/supabase-js';
+import { dataStore } from '../lib/dataStore';
+
+type CleanupOutcome = 'removed' | 'kept' | 'unverified' | 'failed';
+
+// Remove a PDF this attempt JUST uploaded when the database save failed.
+// Only touches the one object this attempt created (uploads use upsert:false, so an
+// existing file can never be the one removed), and only if no database record uses it.
+const cleanupUploadedPdf = async (path: string): Promise<CleanupOutcome> => {
+  if (!supabase) return 'unverified';
+  try {
+    const { data: refs, error: refErr } = await supabase
+      .from('question_papers')
+      .select('id')
+      .like('file_path', `%${path}`)
+      .limit(1);
+    if (refErr) return 'unverified';
+    if (refs && refs.length > 0) return 'kept';
+    const { error: rmErr } = await supabase.storage.from('pyq-papers').remove([path]);
+    return rmErr ? 'failed' : 'removed';
+  } catch {
+    return 'unverified';
+  }
+};
+
+const describeCleanup = (outcome: CleanupOutcome, path: string): string => {
+  switch (outcome) {
+    case 'removed':
+      return ' The PDF that was just uploaded has been removed from Storage.';
+    case 'kept':
+      return ' The uploaded PDF was kept because a database record already uses it.';
+    case 'failed':
+      return ` The uploaded PDF "${path}" could not be removed automatically; delete it from the pyq-papers bucket manually.`;
+    default:
+      return ` Could not verify whether the uploaded PDF "${path}" is in use, so it was left in Storage.`;
+  }
+};
 
 interface AdminDashboardProps {
   departments: Department[];
@@ -336,8 +372,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setDeptName('');
       setDeptCode('');
       setDeptDescription('');
-    } catch {
-      showToast('Failed to save department.', 'error');
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to save department.', 'error');
     }
   };
 
@@ -399,8 +435,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setSubjectPaperCode('');
       setSubjectElectiveGroup('');
       setSubjectNote('');
-    } catch {
-      showToast('Failed to save subject.', 'error');
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to save subject.', 'error');
     }
   };
 
@@ -453,6 +489,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       return;
     }
 
+    if (!isSupabaseConfigured() || !supabase) {
+      showToast('Supabase is not configured, so the PDF cannot be uploaded. Nothing was saved.', 'error');
+      return;
+    }
+
     isUploadingRef.current = true;
     setIsUploading(true);
     setUploadProgress(20);
@@ -476,33 +517,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
     }, 120);
 
+    let uploadedPath: string | null = null; // object created by THIS attempt (for cleanup)
     try {
-      let finalFilePath = `/papers/${slugify(fileName)}`;
-
-      // Upload to Supabase Storage bucket 'pyq-papers' with department prefix
-      if (isSupabaseConfigured() && supabase && selectedFile) {
-        try {
-          const timestamp = Date.now();
-          const cleanKey = `${deptSlug}_${semSlug}_${slugify(subCode)}_${slugify(String(paperExamYear))}_${slugify(paperExamType)}_${timestamp}.pdf`;
-          const { data: uploadRes, error: uploadErr } = await supabase.storage
-            .from('pyq-papers')
-            .upload(cleanKey, selectedFile, {
-              contentType: 'application/pdf',
-              upsert: true,
-            });
-
-          if (uploadErr) {
-            console.warn('Supabase storage upload notice:', uploadErr.message);
-          } else if (uploadRes) {
-            const { data: publicRes } = supabase.storage
-              .from('pyq-papers')
-              .getPublicUrl(uploadRes.path);
-            finalFilePath = publicRes?.publicUrl || uploadRes.path;
-          }
-        } catch (storageErr) {
-          console.warn('Storage operation failed, falling back to local paper path:', storageErr);
-        }
+      if (!isSupabaseConfigured() || !supabase) {
+        throw new Error('Supabase is not configured, so the PDF cannot be uploaded. Nothing was saved.');
       }
+
+      // Upload to Supabase Storage bucket 'pyq-papers' (required: no local fake path)
+      const timestamp = Date.now();
+      const cleanKey = `${deptSlug}_${semSlug}_${slugify(subCode)}_${slugify(String(paperExamYear))}_${slugify(paperExamType)}_${timestamp}.pdf`;
+      const { data: uploadRes, error: uploadErr } = await supabase.storage
+        .from('pyq-papers')
+        .upload(cleanKey, selectedFile, {
+          contentType: 'application/pdf',
+          upsert: false, // never overwrite an existing Storage file
+        });
+
+      if (uploadErr) {
+        throw new Error(`PDF upload to Supabase Storage failed: ${uploadErr.message}`);
+      }
+      if (!uploadRes?.path) {
+        throw new Error('PDF upload to Supabase Storage did not return a file path.');
+      }
+      uploadedPath = uploadRes.path;
+
+      const { data: publicRes } = supabase.storage.from('pyq-papers').getPublicUrl(uploadRes.path);
+      const finalFilePath = publicRes?.publicUrl || uploadRes.path;
 
       if (interval) clearInterval(interval);
       setUploadProgress(100);
@@ -529,9 +569,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (fileInput) fileInput.value = '';
 
       showToast(`Question Paper for ${targetDept?.code || 'Dept'} ${subCode} (Session: ${paperExamYear}) uploaded successfully.`);
-    } catch {
+    } catch (err: any) {
       if (interval) clearInterval(interval);
-      showToast('Failed to upload question paper.', 'error');
+      let message = err?.message || 'Failed to upload question paper.';
+      if (uploadedPath) {
+        // PDF reached Storage but the database save failed: don't leave an orphan file behind
+        message += describeCleanup(await cleanupUploadedPdf(uploadedPath), uploadedPath);
+      }
+      showToast(message, 'error');
     } finally {
       if (interval) clearInterval(interval);
       isUploadingRef.current = false;
@@ -593,6 +638,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!editingPaper || isUpdatingPaperRef.current || isUpdatingPaper) return;
     isUpdatingPaperRef.current = true;
     setIsUpdatingPaper(true);
+    let replacementPath: string | null = null; // object created by THIS attempt (for cleanup)
     try {
       let updatedFilePath = editingPaper.filePath;
       let updatedFileName = editingPaper.fileName;
@@ -602,33 +648,35 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         updatedFileName = editPaperFile.name;
         updatedFileSize = editPaperFile.size;
 
-        if (isSupabaseConfigured() && supabase) {
-          try {
-            const dept = departments.find((d) => d.id === editingPaper.departmentId);
-            const sem = semesters.find((s) => s.id === editingPaper.semesterId);
-            const deptSlug = slugify(dept?.code || editingPaper.departmentId);
-            const semSlug = `sem${sem?.semesterNumber || 1}`;
-            const subCode = editingPaper.subjectCode || 'BT-000';
-            const timestamp = Date.now();
-            const cleanKey = `${deptSlug}_${semSlug}_${slugify(subCode)}_${slugify(String(editPaperExamYear))}_${slugify(editPaperExamType)}_${timestamp}.pdf`;
-
-            const { data: uploadRes, error: uploadErr } = await supabase.storage
-              .from('pyq-papers')
-              .upload(cleanKey, editPaperFile, {
-                contentType: 'application/pdf',
-                upsert: true,
-              });
-
-            if (!uploadErr && uploadRes) {
-              const { data: publicRes } = supabase.storage
-                .from('pyq-papers')
-                .getPublicUrl(uploadRes.path);
-              updatedFilePath = publicRes?.publicUrl || uploadRes.path;
-            }
-          } catch (storageErr) {
-            console.warn('Supabase storage replacement upload notice:', storageErr);
-          }
+        if (!isSupabaseConfigured() || !supabase) {
+          throw new Error('Supabase is not configured, so the replacement PDF cannot be uploaded. Nothing was saved.');
         }
+
+        const dept = departments.find((d) => d.id === editingPaper.departmentId);
+        const sem = semesters.find((s) => s.id === editingPaper.semesterId);
+        const deptSlug = slugify(dept?.code || editingPaper.departmentId);
+        const semSlug = `sem${sem?.semesterNumber || 1}`;
+        const subCode = editingPaper.subjectCode || 'BT-000';
+        const timestamp = Date.now();
+        const cleanKey = `${deptSlug}_${semSlug}_${slugify(subCode)}_${slugify(String(editPaperExamYear))}_${slugify(editPaperExamType)}_${timestamp}.pdf`;
+
+        const { data: uploadRes, error: uploadErr } = await supabase.storage
+          .from('pyq-papers')
+          .upload(cleanKey, editPaperFile, {
+            contentType: 'application/pdf',
+            upsert: false, // never overwrite an existing Storage file
+          });
+
+        if (uploadErr) {
+          throw new Error(`PDF upload to Supabase Storage failed: ${uploadErr.message}`);
+        }
+        if (!uploadRes?.path) {
+          throw new Error('PDF upload to Supabase Storage did not return a file path.');
+        }
+        replacementPath = uploadRes.path;
+
+        const { data: publicRes } = supabase.storage.from('pyq-papers').getPublicUrl(uploadRes.path);
+        updatedFilePath = publicRes?.publicUrl || uploadRes.path;
       }
 
       await onUpdatePaper(editingPaper.id, {
@@ -643,7 +691,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setEditingPaper(null);
       setEditPaperFile(null);
     } catch (err: any) {
-      showToast(err?.message || 'Failed to update question paper.', 'error');
+      let message = err?.message || 'Failed to update question paper.';
+      if (replacementPath) {
+        // New PDF reached Storage but the database update failed: don't leave an orphan file
+        message += describeCleanup(await cleanupUploadedPdf(replacementPath), replacementPath);
+      }
+      showToast(message, 'error');
     } finally {
       isUpdatingPaperRef.current = false;
       setIsUpdatingPaper(false);
@@ -667,6 +720,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   });
 
   const legacyPapers = papers.filter((p) => !isAcademicSession(p.examinationYear));
+
+  // Database read failures recorded by the data store (shown instead of silently using cached data)
+  const dbReadErrors = dataStore.getDbReadErrors();
 
   const handleCopySql = () => {
     navigator.clipboard.writeText(SUPABASE_SQL_SETUP);
@@ -784,6 +840,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }`}>
           {toastMessage.type === 'error' ? <AlertCircle className="w-4 h-4" /> : <Check className="w-4 h-4" />}
           <span>{toastMessage.text}</span>
+        </div>
+      )}
+
+      {dbReadErrors.length > 0 && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-2xl border border-red-300 bg-red-50 px-4 py-3 text-xs font-semibold text-red-800"
+        >
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="font-extrabold">
+              Could not load data from Supabase. The lists below may be outdated cached data.
+            </p>
+            {dbReadErrors.map((line) => (
+              <p key={line} className="font-mono text-[11px] break-all">{line}</p>
+            ))}
+          </div>
         </div>
       )}
 
