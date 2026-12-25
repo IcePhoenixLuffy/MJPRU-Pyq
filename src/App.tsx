@@ -465,6 +465,7 @@ export default function App() {
               onUpdatePaper={handleUpdatePaper}
               onDeletePaper={handleDeletePaper}
               onResetData={handleResetData}
+              onRefreshData={refreshData}
               onViewPaper={handleViewPaper}
             />
           )}
