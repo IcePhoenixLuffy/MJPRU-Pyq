@@ -305,9 +305,12 @@ export default function App() {
   };
 
   const handleDeletePaper = async (id: string) => {
-    const res = await dataStore.deleteQuestionPaper(id);
-    await refreshData();
-    return res;
+    try {
+      return await dataStore.deleteQuestionPaper(id);
+    } finally {
+      // Refresh even if the delete threw (e.g. record deleted but PDF cleanup failed)
+      await refreshData();
+    }
   };
 
   const handleResetData = () => {
