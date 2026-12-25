@@ -3,6 +3,60 @@ import { filterQuestionPapers, calculateStatistics, slugify, getPaperCompositeKe
 import { supabase, isSupabaseConfigured } from './supabase';
 import { resolvePdfUrl, getStorageKeysForPaper } from '../utils/pdfGenerator';
 
+// ---------------------------------------------------------------------------
+// ID helpers: Supabase tables use UUID primary keys, but the built-in data uses
+// readable local ids such as 'dept-csit', 'year-1' and 'sem-3'. These helpers
+// translate between the two ONLY at the database boundary.
+// ---------------------------------------------------------------------------
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const isUuid = (v: string): boolean => UUID_RE.test(v);
+
+// Deterministic UUID for a built-in local id (same input => same UUID, always)
+export const stableUuid = (seed: string): string => {
+  const parts: number[] = [];
+  for (let k = 0; k < 4; k++) {
+    let h = (0x811c9dc5 ^ Math.imul(k + 1, 0x9e3779b1)) >>> 0;
+    for (let i = 0; i < seed.length; i++) {
+      h ^= seed.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    parts.push(h);
+  }
+  const hex = parts.map((n) => n.toString(16).padStart(8, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+};
+
+// Real random UUID for anything created from now on
+export const newId = (): string =>
+  typeof crypto !== 'undefined' && typeof (crypto as any).randomUUID === 'function'
+    ? (crypto as any).randomUUID()
+    : stableUuid(`${Date.now()}-${Math.random()}`);
+
+export const toDbId = (id: string): string => (isUuid(id) ? id : stableUuid(id));
+
+// The ONE Storage object key (inside the 'pyq-papers' bucket) that a paper's file_path points to.
+// Returns null when the path does not point into the bucket (e.g. legacy '/papers/...' paths).
+// Unlike getStorageKeysForPaper (used for tombstones), this never guesses from file names.
+export const getExactStoragePath = (filePath?: string): string | null => {
+  if (!filePath) return null;
+  const clean = filePath.split('#')[0].split('?')[0];
+  const marker = '/pyq-papers/';
+  let key: string | null = null;
+  const idx = clean.indexOf(marker);
+  if (idx !== -1) {
+    key = clean.slice(idx + marker.length);
+  } else if (!clean.startsWith('/') && !/^[a-z][a-z0-9+.-]*:/i.test(clean)) {
+    key = clean; // already a bare object key
+  }
+  if (!key) return null;
+  try {
+    key = decodeURIComponent(key);
+  } catch {
+    /* keep as is */
+  }
+  return key || null;
+};
+
 export const INITIAL_ACADEMIC_YEARS: AcademicYear[] = [
   { id: 'year-1', name: '1st Year', yearNumber: 1 },
   { id: 'year-2', name: '2nd Year', yearNumber: 2 },
@@ -655,6 +709,125 @@ export class DataStore {
   private semesters: Semester[] = INITIAL_SEMESTERS;
   private isInitialized = false;
   private deletedStorageKeys = new Set<string>();
+  private dbIdAlias = new Map<string, string>(); // stable UUID -> built-in local id
+  private dbReadErrors: Record<string, string> = {}; // table -> last SELECT error
+
+  private setReadError(table: string, error: { message: string } | null) {
+    if (error) this.dbReadErrors[table] = error.message;
+    else delete this.dbReadErrors[table];
+  }
+
+  /** Database read failures (so the admin UI can show them instead of hiding them). */
+  getDbReadErrors(): string[] {
+    return Object.entries(this.dbReadErrors).map(([table, msg]) => `${table}: ${msg}`);
+  }
+
+  private registerAliases() {
+    const add = (id: string) => {
+      if (id && !isUuid(id)) this.dbIdAlias.set(stableUuid(id), id);
+    };
+    this.academicYears.forEach((y) => add(y.id));
+    this.semesters.forEach((x) => add(x.id));
+    this.departments.forEach((d) => add(d.id));
+    this.subjects.forEach((x) => add(x.id));
+  }
+
+  private fromDbId(id: string): string {
+    return this.dbIdAlias.get(id) ?? id;
+  }
+
+  private dbFail(action: string, error: { message: string; code?: string }): Error {
+    let hint = '';
+    if (error.code === '42501' || /row-level security/i.test(error.message)) {
+      hint = ' (Permission denied by Supabase RLS - make sure you are logged in as the admin and the admin write policy exists.)';
+    } else if (error.code === '23503') {
+      hint = ' (A referenced row is missing - run the academic_years/semesters seed SQL once.)';
+    } else if (error.code === '23505') {
+      hint = ' (This record already exists.)';
+    }
+    console.error(`Supabase ${action} failed:`, error);
+    return new Error(`${action} failed: ${error.message}${hint}`);
+  }
+
+  // Built-in departments/subjects only exist locally until needed; make sure they
+  // exist in the database before something references them (foreign keys).
+  private async ensureReferenceRows(departmentId: string, subjectId?: string): Promise<void> {
+    if (!isSupabaseConfigured() || !supabase) return;
+    const dept = this.departments.find((d) => d.id === departmentId);
+    if (dept && !isUuid(dept.id)) {
+      const { error } = await supabase.from('departments').upsert(
+        {
+          id: toDbId(dept.id),
+          name: dept.name,
+          slug: dept.slug,
+          code: dept.code,
+          description: dept.description,
+          icon_name: dept.iconName,
+        },
+        { onConflict: 'id' }
+      );
+      if (error) throw this.dbFail('Saving department', error);
+    }
+    if (subjectId) {
+      const sub = this.subjects.find((x) => x.id === subjectId);
+      if (sub && !isUuid(sub.id)) {
+        const { error } = await supabase.from('subjects').upsert(
+          {
+            id: toDbId(sub.id),
+            department_id: toDbId(sub.departmentId),
+            semester_id: toDbId(sub.semesterId),
+            subject_name: sub.subjectName,
+            subject_code: sub.subjectCode,
+            credits: sub.credits || 4,
+            category: sub.category || 'Theory',
+            elective_group: sub.electiveGroup || null,
+            note: sub.note || null,
+            paper_code: sub.paperCode || null,
+          },
+          { onConflict: 'id' }
+        );
+        if (error) throw this.dbFail('Saving subject', error);
+      }
+    }
+  }
+
+  /** True if any question_papers row (optionally excluding one id) points at this Storage object. */
+  private async isStorageObjectReferenced(storagePath: string, excludeId?: string): Promise<boolean> {
+    if (!supabase) return true; // cannot verify => treat as in use (never delete)
+    const encoded = storagePath.split('/').map(encodeURIComponent).join('/');
+    const patterns = Array.from(new Set([storagePath, encoded]));
+    for (const pattern of patterns) {
+      let query = supabase.from('question_papers').select('id').like('file_path', `%${pattern}`).limit(1);
+      if (excludeId) query = query.neq('id', excludeId);
+      const { data, error } = await query;
+      if (error) throw this.dbFail('Checking whether the PDF is still used', error);
+      if (data && data.length > 0) return true;
+    }
+    return false;
+  }
+
+  /** Removes exactly one object from the pyq-papers bucket and confirms it is really gone. */
+  private async removeStorageObject(
+    storagePath: string
+  ): Promise<{ status: 'removed' | 'absent' | 'failed'; reason?: string }> {
+    if (!supabase) return { status: 'failed', reason: 'Supabase client is unavailable' };
+    const bucket = supabase.storage.from('pyq-papers');
+
+    const { data: removed, error: removeErr } = await bucket.remove([storagePath]);
+    if (removeErr) return { status: 'failed', reason: removeErr.message };
+    if (removed && removed.length > 0) return { status: 'removed' };
+
+    // An empty result means either "already gone" or "Storage policy silently blocked it": check which.
+    const slash = storagePath.lastIndexOf('/');
+    const dir = slash === -1 ? '' : storagePath.slice(0, slash);
+    const name = slash === -1 ? storagePath : storagePath.slice(slash + 1);
+    const { data: found, error: listErr } = await bucket.list(dir, { search: name, limit: 100 });
+    if (listErr) return { status: 'failed', reason: `removal could not be confirmed (${listErr.message})` };
+    if (found && found.some((o: { name: string }) => o.name === name)) {
+      return { status: 'failed', reason: 'Storage did not allow the delete (check the Storage delete policy for the admin)' };
+    }
+    return { status: 'absent' };
+  }
 
   constructor() {
     this.initialize();
@@ -839,6 +1012,7 @@ export class DataStore {
     }
 
     this.isInitialized = true;
+    this.registerAliases();
     this.hydratePaperMetadata();
   }
 
@@ -888,48 +1062,63 @@ export class DataStore {
 
   // Departments
   async getDepartments(): Promise<Department[]> {
+    this.registerAliases();
     if (isSupabaseConfigured() && supabase) {
-      try {
-        const { data, error } = await supabase.from('departments').select('*').order('name');
-        if (!error && data && data.length > 0) {
-          return data.map((d) => ({
-            id: d.id,
-            name: d.name,
-            slug: d.slug,
-            code: d.code,
-            description: d.description || '',
-            iconName: d.icon_name || 'GraduationCap',
-            createdAt: d.created_at,
-          }));
-        }
-      } catch (err) {
-        console.warn('Supabase departments fetch fallback:', err);
+      const { data, error } = await supabase.from('departments').select('*').order('name');
+      if (error) {
+        console.error('Supabase departments fetch failed:', error);
+        this.setReadError('departments', error);
+      } else if (data) {
+        this.setReadError('departments', null);
+        const fromDb: Department[] = data.map((d) => ({
+          id: this.fromDbId(d.id),
+          name: d.name,
+          slug: d.slug,
+          code: d.code,
+          description: d.description || '',
+          iconName: d.icon_name || 'GraduationCap',
+          createdAt: d.created_at,
+        }));
+        // Built-in departments stay (database version wins if it was edited);
+        // admin-created departments come ONLY from the database.
+        const dbMap = new Map(fromDb.map((d) => [d.id, d]));
+        const merged = this.departments.filter((d) => !isUuid(d.id)).map((d) => dbMap.get(d.id) ?? d);
+        fromDb.forEach((d) => {
+          if (!merged.some((m) => m.id === d.id)) merged.push(d);
+        });
+        this.departments = merged;
+        this.saveToStorage();
+        this.hydratePaperMetadata();
+        return [...this.departments];
       }
     }
     return [...this.departments];
   }
 
   async addDepartment(dept: Omit<Department, 'id' | 'createdAt' | 'slug'>): Promise<Department> {
+    if (!isSupabaseConfigured() || !supabase) {
+      throw new Error(
+        'Supabase is not configured, so the department was NOT saved. Check the Supabase URL and anon key in your environment settings.'
+      );
+    }
     const newDept: Department = {
       ...dept,
-      id: `dept-${Date.now()}`,
+      id: newId(),
       slug: slugify(dept.name),
       createdAt: new Date().toISOString(),
     };
 
     if (isSupabaseConfigured() && supabase) {
-      try {
-        await supabase.from('departments').insert({
-          id: newDept.id,
-          name: newDept.name,
-          slug: newDept.slug,
-          code: newDept.code,
-          description: newDept.description,
-          icon_name: newDept.iconName,
-        });
-      } catch (err) {
-        console.warn('Supabase add department fallback:', err);
-      }
+      const { error } = await supabase.from('departments').insert({
+        id: newDept.id,
+        name: newDept.name,
+        slug: newDept.slug,
+        code: newDept.code,
+        description: newDept.description,
+        icon_name: newDept.iconName,
+      });
+      // Only show the department if the database really accepted it
+      if (error) throw this.dbFail('Creating department', error);
     }
 
     this.departments.push(newDept);
@@ -949,17 +1138,19 @@ export class DataStore {
     };
 
     if (isSupabaseConfigured() && supabase) {
-      try {
-        await supabase.from('departments').update({
+      // upsert so built-in departments (not yet in the database) are saved too
+      const { error } = await supabase.from('departments').upsert(
+        {
+          id: toDbId(id),
           name: updated.name,
           slug: updated.slug,
           code: updated.code,
           description: updated.description,
           icon_name: updated.iconName,
-        }).eq('id', id);
-      } catch (err) {
-        console.warn('Supabase update department fallback:', err);
-      }
+        },
+        { onConflict: 'id' }
+      );
+      if (error) throw this.dbFail('Updating department', error);
     }
 
     this.departments[index] = updated;
@@ -970,10 +1161,10 @@ export class DataStore {
 
   async deleteDepartment(id: string): Promise<boolean> {
     if (isSupabaseConfigured() && supabase) {
-      try {
-        await supabase.from('departments').delete().eq('id', id);
-      } catch (err) {
-        console.warn('Supabase delete department fallback:', err);
+      const { data, error } = await supabase.from('departments').delete().eq('id', toDbId(id)).select('id');
+      if (error) throw this.dbFail('Deleting department', error);
+      if (isUuid(id) && (!data || data.length === 0)) {
+        throw new Error('Deleting department failed: nothing was deleted (not logged in as admin, or blocked by RLS).');
       }
     }
 
@@ -998,7 +1189,49 @@ export class DataStore {
   }
 
   // Subjects
+  private async loadSubjectsFromDb(): Promise<void> {
+    if (!isSupabaseConfigured() || !supabase) return;
+    this.registerAliases();
+    const { data, error } = await supabase.from('subjects').select('*');
+    if (error) {
+      console.error('Supabase subjects fetch failed:', error);
+      this.setReadError('subjects', error);
+      return;
+    }
+    this.setReadError('subjects', null);
+    if (!data) return;
+
+    const fromDb: Subject[] = data.map((row) => {
+      const semesterId = this.fromDbId(row.semester_id);
+      const sem = this.semesters.find((x) => x.id === semesterId);
+      return {
+        id: this.fromDbId(row.id),
+        departmentId: this.fromDbId(row.department_id),
+        semesterId,
+        academicYearId: sem?.academicYearId,
+        subjectName: row.subject_name,
+        subjectCode: row.subject_code,
+        paperCode: row.paper_code || undefined,
+        credits: row.credits ?? 4,
+        category: row.category || 'Theory',
+        electiveGroup: row.elective_group || undefined,
+        note: row.note || undefined,
+        createdAt: row.created_at || new Date().toISOString(),
+      };
+    });
+
+    const dbMap = new Map(fromDb.map((x) => [x.id, x]));
+    const merged = this.subjects.filter((x) => !isUuid(x.id)).map((x) => dbMap.get(x.id) ?? x);
+    fromDb.forEach((x) => {
+      if (!merged.some((m) => m.id === x.id)) merged.push(x);
+    });
+    this.subjects = merged;
+    this.saveToStorage();
+    this.hydratePaperMetadata();
+  }
+
   async getSubjects(departmentId?: string, semesterId?: string): Promise<Subject[]> {
+    await this.loadSubjectsFromDb();
     let list = [...this.subjects];
     if (departmentId && departmentId !== 'all') {
       list = list.filter((s) => s.departmentId === departmentId);
@@ -1012,27 +1245,25 @@ export class DataStore {
   async addSubject(sub: Omit<Subject, 'id' | 'createdAt'>): Promise<Subject> {
     const newSub: Subject = {
       ...sub,
-      id: `sub-${Date.now()}`,
+      id: newId(),
       createdAt: new Date().toISOString(),
     };
 
     if (isSupabaseConfigured() && supabase) {
-      try {
-        await supabase.from('subjects').insert({
-          id: newSub.id,
-          department_id: newSub.departmentId,
-          semester_id: newSub.semesterId,
-          subject_name: newSub.subjectName,
-          subject_code: newSub.subjectCode,
-          credits: newSub.credits || 4,
-          category: newSub.category || 'Theory',
-          elective_group: newSub.electiveGroup || null,
-          note: newSub.note || null,
-          paper_code: newSub.paperCode || null,
-        });
-      } catch (err) {
-        console.warn('Supabase add subject fallback:', err);
-      }
+      await this.ensureReferenceRows(newSub.departmentId);
+      const { error } = await supabase.from('subjects').insert({
+        id: newSub.id,
+        department_id: toDbId(newSub.departmentId),
+        semester_id: toDbId(newSub.semesterId),
+        subject_name: newSub.subjectName,
+        subject_code: newSub.subjectCode,
+        credits: newSub.credits || 4,
+        category: newSub.category || 'Theory',
+        elective_group: newSub.electiveGroup || null,
+        note: newSub.note || null,
+        paper_code: newSub.paperCode || null,
+      });
+      if (error) throw this.dbFail('Creating subject', error);
     }
 
     this.subjects.push(newSub);
@@ -1048,21 +1279,23 @@ export class DataStore {
     const updated = { ...this.subjects[index], ...updates };
 
     if (isSupabaseConfigured() && supabase) {
-      try {
-        await supabase.from('subjects').update({
+      await this.ensureReferenceRows(updated.departmentId);
+      const { error } = await supabase.from('subjects').upsert(
+        {
+          id: toDbId(id),
           subject_name: updated.subjectName,
           subject_code: updated.subjectCode,
-          department_id: updated.departmentId,
-          semester_id: updated.semesterId,
+          department_id: toDbId(updated.departmentId),
+          semester_id: toDbId(updated.semesterId),
           credits: updated.credits,
           category: updated.category,
           elective_group: updated.electiveGroup,
           note: updated.note,
           paper_code: updated.paperCode,
-        }).eq('id', id);
-      } catch (err) {
-        console.warn('Supabase update subject fallback:', err);
-      }
+        },
+        { onConflict: 'id' }
+      );
+      if (error) throw this.dbFail('Updating subject', error);
     }
 
     this.subjects[index] = updated;
@@ -1073,10 +1306,10 @@ export class DataStore {
 
   async deleteSubject(id: string): Promise<boolean> {
     if (isSupabaseConfigured() && supabase) {
-      try {
-        await supabase.from('subjects').delete().eq('id', id);
-      } catch (err) {
-        console.warn('Supabase delete subject fallback:', err);
+      const { data, error } = await supabase.from('subjects').delete().eq('id', toDbId(id)).select('id');
+      if (error) throw this.dbFail('Deleting subject', error);
+      if (isUuid(id) && (!data || data.length === 0)) {
+        throw new Error('Deleting subject failed: nothing was deleted (not logged in as admin, or blocked by RLS).');
       }
     }
 
@@ -1093,6 +1326,8 @@ export class DataStore {
     try {
       const papersMap = new Map<string, QuestionPaper>();
       const compositeSeen = new Map<string, string>(); // compositeKey -> paperId
+      let dbFetchOk = false;
+      this.registerAliases();
 
       // 1. Fetch from Supabase database table 'question_papers'
       try {
@@ -1101,7 +1336,12 @@ export class DataStore {
           .select('*')
           .order('uploaded_at', { ascending: false });
 
-        if (!dbErr && dbRows && dbRows.length > 0) {
+        if (dbErr) {
+          console.error('Supabase question_papers fetch failed:', dbErr);
+          this.setReadError('question_papers', dbErr);
+        } else if (dbRows) {
+          this.setReadError('question_papers', null);
+          dbFetchOk = true;
           dbRows.forEach((row) => {
             if (
               this.deletedStorageKeys.has(row.id) ||
@@ -1111,14 +1351,14 @@ export class DataStore {
               return;
             }
 
-            const targetSub = this.subjects.find((s) => s.id === row.subject_id);
+            const targetSub = this.subjects.find((s) => s.id === this.fromDbId(row.subject_id));
             const resolvedUrl = resolvePdfUrl(row.file_path);
             const paper: QuestionPaper = {
               id: row.id,
-              departmentId: row.department_id,
-              subjectId: row.subject_id,
-              academicYearId: row.academic_year_id,
-              semesterId: row.semester_id,
+              departmentId: this.fromDbId(row.department_id),
+              subjectId: this.fromDbId(row.subject_id),
+              academicYearId: this.fromDbId(row.academic_year_id),
+              semesterId: this.fromDbId(row.semester_id),
               examinationYear: row.examination_year,
               examinationType: (row.examination_type as ExaminationType) || 'Regular',
               filePath: resolvedUrl || row.file_path,
@@ -1139,12 +1379,15 @@ export class DataStore {
             }
           });
         }
-      } catch (dbFetchErr) {
+      } catch (dbFetchErr: any) {
         console.warn('Supabase DB papers fetch fallback:', dbFetchErr);
+        this.setReadError('question_papers', { message: dbFetchErr?.message || String(dbFetchErr) });
       }
 
-      // 2. Include active local repository papers (user uploads in current session)
-      this.papers.forEach((p) => {
+      // 2. Only fall back to locally cached papers if the database could not be reached.
+      // When the database answered, it is the source of truth (a refresh must not
+      // resurrect papers that never reached, or were removed from, Supabase).
+      (dbFetchOk ? [] : this.papers).forEach((p) => {
         if (
           p.filePath &&
           !this.deletedStorageKeys.has(p.id) &&
@@ -1335,8 +1578,9 @@ export class DataStore {
       this.papers = deduplicateQuestionPapers(Array.from(papersMap.values()));
       this.hydratePaperMetadata();
       this.saveToStorage();
-    } catch (err) {
+    } catch (err: any) {
       console.warn('Supabase sync overall fallback:', err);
+      this.setReadError('question_papers', { message: err?.message || String(err) });
     }
   }
 
@@ -1355,6 +1599,10 @@ export class DataStore {
   }
 
   async addQuestionPaper(paper: Omit<QuestionPaper, 'id' | 'uploadedAt' | 'downloadCount'>): Promise<QuestionPaper> {
+    // Make sure the department/subject rows this paper points to exist in the database
+    // BEFORE touching local state, so a failure leaves nothing half-saved.
+    await this.ensureReferenceRows(paper.departmentId, paper.subjectId);
+    const papersBackup = [...this.papers];
     const resolvedPath = resolvePdfUrl(paper.filePath);
     
     // Lookup target subject to ensure subjectCode and subjectName match
@@ -1404,7 +1652,7 @@ export class DataStore {
       finalPaper = {
         ...paper,
         filePath: resolvedPath,
-        id: `paper-${Date.now()}`,
+        id: newId(),
         uploadedAt: new Date().toISOString(),
         downloadCount: 0,
         subjectCode: subCode,
@@ -1426,10 +1674,10 @@ export class DataStore {
     if (isSupabaseConfigured() && supabase) {
       try {
         const payload: Record<string, any> = {
-          department_id: finalPaper.departmentId,
-          subject_id: finalPaper.subjectId,
-          academic_year_id: finalPaper.academicYearId,
-          semester_id: finalPaper.semesterId,
+          department_id: toDbId(finalPaper.departmentId),
+          subject_id: toDbId(finalPaper.subjectId),
+          academic_year_id: toDbId(finalPaper.academicYearId),
+          semester_id: toDbId(finalPaper.semesterId),
           examination_year: finalPaper.examinationYear,
           examination_type: finalPaper.examinationType,
           file_path: resolvedPath,
@@ -1441,15 +1689,16 @@ export class DataStore {
         };
 
         // Check if record already exists in Supabase by composite tuple
-        const { data: existingRows } = await supabase
+        const { data: existingRows, error: lookupErr } = await supabase
           .from('question_papers')
           .select('id')
-          .eq('department_id', finalPaper.departmentId)
-          .eq('semester_id', finalPaper.semesterId)
-          .eq('subject_id', finalPaper.subjectId)
+          .eq('department_id', payload.department_id)
+          .eq('semester_id', payload.semester_id)
+          .eq('subject_id', payload.subject_id)
           .eq('examination_year', finalPaper.examinationYear)
           .eq('examination_type', finalPaper.examinationType)
           .limit(1);
+        if (lookupErr) throw this.dbFail('Checking existing paper', lookupErr);
 
         if (existingRows && existingRows.length > 0) {
           const existingDbId = existingRows[0].id;
@@ -1458,16 +1707,17 @@ export class DataStore {
           if (targetIdx !== -1) {
             this.papers[targetIdx].id = existingDbId;
           }
-          await supabase.from('question_papers').update(payload).eq('id', existingDbId);
+          const { error: updErr } = await supabase.from('question_papers').update(payload).eq('id', existingDbId);
+          if (updErr) throw this.dbFail('Updating question paper', updErr);
         } else {
-          const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(finalPaper.id);
-          if (isUuid) payload.id = finalPaper.id;
+          if (isUuid(finalPaper.id)) payload.id = finalPaper.id;
 
           const { data: insertedData, error: insertErr } = await supabase
             .from('question_papers')
             .insert(payload)
             .select()
             .single();
+          if (insertErr) throw this.dbFail('Saving question paper', insertErr);
 
           if (insertedData && insertedData.id) {
             finalPaper.id = insertedData.id;
@@ -1476,12 +1726,11 @@ export class DataStore {
               this.papers[targetIdx].id = insertedData.id;
             }
           }
-          if (insertErr) {
-            console.warn('Supabase add question paper notice:', insertErr.message);
-          }
         }
       } catch (err) {
-        console.warn('Supabase add question paper fallback:', err);
+        // Database did NOT accept the paper: undo the local change and tell the admin
+        this.papers = papersBackup;
+        throw err;
       }
     }
 
@@ -1501,19 +1750,28 @@ export class DataStore {
     }
 
     if (isSupabaseConfigured() && supabase) {
-      try {
-        const payload: Record<string, any> = {
-          examination_year: updated.examinationYear,
-          examination_type: updated.examinationType,
-          description: updated.description,
-        };
-        if (updates.filePath) payload.file_path = updated.filePath;
-        if (updates.fileName) payload.file_name = updated.fileName;
-        if (updates.fileSizeBytes) payload.file_size_bytes = updated.fileSizeBytes;
+      if (!isUuid(id)) {
+        throw new Error(
+          'This paper is not stored in the Supabase database (it only exists as a cached or Storage-discovered entry), so the edit was NOT saved.'
+        );
+      }
+      const payload: Record<string, any> = {
+        examination_year: updated.examinationYear,
+        examination_type: updated.examinationType,
+        description: updated.description,
+      };
+      if (updates.filePath) payload.file_path = updated.filePath;
+      if (updates.fileName) payload.file_name = updated.fileName;
+      if (updates.fileSizeBytes) payload.file_size_bytes = updated.fileSizeBytes;
 
-        await supabase.from('question_papers').update(payload).eq('id', id);
-      } catch (err) {
-        console.warn('Supabase update paper fallback:', err);
+      const { data: updRows, error: updErr } = await supabase
+        .from('question_papers')
+        .update(payload)
+        .eq('id', id)
+        .select('id');
+      if (updErr) throw this.dbFail('Updating question paper', updErr);
+      if (!updRows || updRows.length === 0) {
+        throw new Error('Updating question paper failed: nothing was updated (not logged in as admin, or blocked by RLS).');
       }
     }
 
@@ -1524,8 +1782,18 @@ export class DataStore {
   }
 
   async deleteQuestionPaper(id: string): Promise<boolean> {
-    const target = this.papers.find((p) => p.id === id) || 
-                   this.papers.find((p) => p.filePath.includes(id) || p.fileName === id);
+    // Exact paper ID first. The fallback accepts only an EXACT file path / file name that
+    // identifies exactly ONE paper; partial matches and ambiguous matches are never used.
+    let target = this.papers.find((p) => p.id === id);
+    if (!target) {
+      const exactMatches = this.papers.filter((p) => p.filePath === id || p.fileName === id);
+      if (exactMatches.length === 1) {
+        target = exactMatches[0];
+      } else if (exactMatches.length > 1) {
+        console.warn('Deletion refused: more than one paper matches', id, '- use the paper id.');
+        return false;
+      }
+    }
 
     if (!target) {
       console.warn('Target question paper not found for deletion with id:', id);
@@ -1534,78 +1802,97 @@ export class DataStore {
 
     const candidateStorageKeys = getStorageKeysForPaper(target);
 
-    // 1. Delete corresponding PDF object from Supabase Storage bucket 'pyq-papers'
-    if (isSupabaseConfigured() && supabase && candidateStorageKeys.length > 0) {
-      try {
-        const { data: removeData, error: removeErr } = await supabase.storage
-          .from('pyq-papers')
-          .remove(candidateStorageKeys);
+    // Exact Storage object of THIS paper (taken from its own file_path, never guessed from file names)
+    const storagePath = getExactStoragePath(target.filePath);
+    let storageProblem: string | null = null;
+    let fileStillInUse = false; // another record still points at the same Storage object
 
-        if (removeErr) {
-          console.error('Supabase storage delete error:', removeErr);
-          // Safety requirement: Do not delete database record if Storage deletion fails
-          throw new Error(`Storage deletion failed: ${removeErr.message}`);
-        } else {
-          console.log('Supabase storage removed object(s):', removeData);
-        }
-      } catch (err: any) {
-        console.error('Failed to delete file from Supabase Storage:', err);
-        throw err;
-      }
-    }
-
-    // 2. Delete corresponding database record from 'question_papers' table
-    // CRITICAL: MUST strictly isolate by target.departmentId and target.id!
-    // NEVER delete across departments with generic unconstrained queries!
     if (isSupabaseConfigured() && supabase) {
-      try {
-        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(target.id);
-        if (isUuid) {
-          const { error: dbIdErr } = await supabase
-            .from('question_papers')
-            .delete()
-            .eq('id', target.id)
-            .eq('department_id', target.departmentId);
-          if (dbIdErr) console.warn('Supabase DB delete by id notice:', dbIdErr.message);
-        }
+      // CRITICAL: strictly isolate by the paper's UUID AND its department.
+      const dbDeptId = toDbId(target.departmentId);
 
-        if (target.filePath) {
-          const { error: dbPathErr } = await supabase
-            .from('question_papers')
-            .delete()
-            .eq('file_path', target.filePath)
-            .eq('department_id', target.departmentId);
-          if (dbPathErr) console.warn('Supabase DB delete by file_path notice:', dbPathErr.message);
-        }
+      // 1. DATABASE FIRST: delete only this record, then verify it is really gone.
+      if (isUuid(target.id)) {
+        const { error: dbIdErr } = await supabase
+          .from('question_papers')
+          .delete()
+          .eq('id', target.id)
+          .eq('department_id', dbDeptId);
+        if (dbIdErr) throw this.dbFail('Deleting question paper', dbIdErr);
 
-        if (target.fileName) {
-          const { error: dbNameErr } = await supabase
-            .from('question_papers')
-            .delete()
-            .eq('file_name', target.fileName)
-            .eq('department_id', target.departmentId);
-          if (dbNameErr) console.warn('Supabase DB delete by file_name notice:', dbNameErr.message);
+        // RLS can delete 0 rows without any error, so confirm
+        const { data: stillThere, error: verifyErr } = await supabase
+          .from('question_papers')
+          .select('id')
+          .eq('id', target.id)
+          .limit(1);
+        if (verifyErr) throw this.dbFail('Verifying paper deletion', verifyErr);
+        if (stillThere && stillThere.length > 0) {
+          throw new Error(
+            'Deleting question paper failed: the record is still in the database (not logged in as admin, or blocked by RLS). The PDF was NOT touched.'
+          );
         }
-      } catch (dbErr) {
-        console.warn('Supabase database paper delete fallback:', dbErr);
+      } else if (storagePath && (await this.isStorageObjectReferenced(storagePath))) {
+        // Entry without a database record of its own (e.g. found only in Storage)
+        throw new Error(
+          'Nothing was deleted: this entry has no database record of its own, but another database record uses the same PDF.'
+        );
+      }
+
+      // 2. ONLY AFTER the database deletion succeeded: remove that one PDF from Storage.
+      if (storagePath) {
+        try {
+          if (await this.isStorageObjectReferenced(storagePath)) {
+            // Another record still points at this exact file: keep it, this is not an error.
+            fileStillInUse = true;
+            console.warn('PDF kept in Storage because another record still uses it:', storagePath);
+          } else {
+            const result = await this.removeStorageObject(storagePath);
+            if (result.status === 'failed') storageProblem = result.reason || 'unknown error';
+          }
+        } catch (err: any) {
+          storageProblem = err?.message || String(err);
+        }
+        if (storageProblem) console.error('Supabase storage cleanup failed:', storagePath, storageProblem);
       }
     }
 
-    // 3. Register deleted keys so syncWithSupabase won't resurrect them
-    candidateStorageKeys.forEach((k) => this.deletedStorageKeys.add(k));
-    if (target.filePath) this.deletedStorageKeys.add(target.filePath);
-    if (target.fileName) this.deletedStorageKeys.add(target.fileName);
+    // 3. Register deleted keys so syncWithSupabase won't resurrect them.
+    // A key that a SURVIVING paper still uses (same file name or same Storage object) is NOT
+    // registered: the sync skips anything registered here, so that would hide the other paper.
+    const keysUsedBySurvivors = new Set<string>();
+    this.papers
+      .filter((p) => p.id !== target.id)
+      .forEach((p) => {
+        if (p.id) keysUsedBySurvivors.add(p.id);
+        if (p.filePath) keysUsedBySurvivors.add(p.filePath);
+        if (p.fileName) keysUsedBySurvivors.add(p.fileName);
+        getStorageKeysForPaper(p).forEach((k) => keysUsedBySurvivors.add(k));
+      });
+    const registerDeletedKey = (key?: string) => {
+      if (!key) return;
+      if (fileStillInUse) return; // the PDF itself is kept for another record
+      if (keysUsedBySurvivors.has(key)) return;
+      this.deletedStorageKeys.add(key);
+    };
+    candidateStorageKeys.forEach(registerDeletedKey);
+    registerDeletedKey(target.filePath);
+    registerDeletedKey(target.fileName);
     if (target.id) this.deletedStorageKeys.add(target.id);
     this.saveDeletedKeys();
 
-    // 4. Remove paper from local repository state strictly for this department
-    this.papers = this.papers.filter((p) => {
-      if (p.id === id || p.id === target.id) return false;
-      if (p.departmentId === target.departmentId && (p.filePath === target.filePath || p.fileName === target.fileName)) return false;
-      return true;
-    });
+    // 4. Remove ONLY the exact target paper from local state, by its unique id.
+    // Never by file name / file path: other records may share a file name or even a Storage object.
+    this.papers = this.papers.filter((p) => p.id !== target.id);
     this.saveToStorage();
     this.hydratePaperMetadata();
+
+    // Database record is gone, but the PDF could not be removed: do NOT report plain success.
+    if (storageProblem) {
+      throw new Error(
+        `The database record was deleted, but the PDF "${storagePath}" is still in the Storage bucket pyq-papers and needs manual cleanup. Reason: ${storageProblem}`
+      );
+    }
 
     return true;
   }
