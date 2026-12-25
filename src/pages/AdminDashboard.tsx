@@ -47,24 +47,10 @@ import { dataStore } from '../lib/dataStore';
 type CleanupOutcome = 'removed' | 'kept' | 'unverified' | 'failed';
 
 // Remove a PDF this attempt JUST uploaded when the database save failed.
-// Only touches the one object this attempt created (uploads use upsert:false, so an
-// existing file can never be the one removed), and only if no database record uses it.
-const cleanupUploadedPdf = async (path: string): Promise<CleanupOutcome> => {
-  if (!supabase) return 'unverified';
-  try {
-    const { data: refs, error: refErr } = await supabase
-      .from('question_papers')
-      .select('id')
-      .like('file_path', `%${path}`)
-      .limit(1);
-    if (refErr) return 'unverified';
-    if (refs && refs.length > 0) return 'kept';
-    const { error: rmErr } = await supabase.storage.from('pyq-papers').remove([path]);
-    return rmErr ? 'failed' : 'removed';
-  } catch {
-    return 'unverified';
-  }
-};
+// Delegates to dataStore so both raw and URL-encoded file_path references are checked
+// and actual Storage deletion is verified (catching silent RLS delete blocks).
+const cleanupUploadedPdf = (path: string): Promise<CleanupOutcome> =>
+  dataStore.cleanupUploadedPdf(path);
 
 const describeCleanup = (outcome: CleanupOutcome, path: string): string => {
   switch (outcome) {
@@ -494,16 +480,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       return;
     }
 
-    isUploadingRef.current = true;
-    setIsUploading(true);
-    setUploadProgress(20);
-
     const targetDept = departments.find((d) => d.id === paperDeptId);
     const targetSem = semesters.find((s) => s.id === paperSemId);
     const targetSubject = subjects.find((s) => s.id === paperSubjectId);
+    if (!targetSubject || targetSubject.departmentId !== paperDeptId || targetSubject.semesterId !== paperSemId) {
+      showToast('The selected subject does not match the chosen department and semester. Please re-select the subject.', 'error');
+      return;
+    }
+
+    isUploadingRef.current = true;
+    setIsUploading(true);
+    setUploadProgress(20);
     const deptSlug = slugify(targetDept?.code || paperDeptId);
     const semSlug = `sem${targetSem?.semesterNumber || 1}`;
-    const subCode = targetSubject?.subjectCode || 'BT-000';
+    const subCode = targetSubject.subjectCode;
     const fileName = selectedFile.name;
 
     let interval: NodeJS.Timeout | null = null;
@@ -549,9 +539,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       await onAddPaper({
         departmentId: paperDeptId,
-        academicYearId: paperYearId,
+        academicYearId: targetSem?.academicYearId || paperYearId,
         semesterId: paperSemId,
-        subjectId: paperSubjectId,
+        subjectId: targetSubject.id,
         examinationYear: normalizeAcademicSession(paperExamYear),
         examinationType: paperExamType,
         filePath: finalFilePath,
@@ -559,8 +549,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         fileSizeBytes: selectedFile.size,
         pageCount: 2,
         description: paperDescription || `University question paper for ${subCode}.`,
-        subjectCode: targetSubject?.subjectCode || subCode,
-        subjectName: targetSubject?.subjectName,
+        subjectCode: targetSubject.subjectCode,
+        subjectName: targetSubject.subjectName,
       });
 
       setSelectedFile(null);
@@ -1521,7 +1511,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <label className="text-xs font-bold text-slate-700">Department</label>
                 <select
                   value={paperDeptId}
-                  onChange={(e) => setPaperDeptId(e.target.value)}
+                  onChange={(e) => {
+                    setPaperDeptId(e.target.value);
+                    setPaperSubjectId('');
+                  }}
                   className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:border-[#0e0fed]"
                 >
                   {departments.map((d) => (
@@ -1552,7 +1545,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <label className="text-xs font-bold text-slate-700">Semester</label>
                   <select
                     value={paperSemId}
-                    onChange={(e) => setPaperSemId(e.target.value)}
+                    onChange={(e) => {
+                      setPaperSemId(e.target.value);
+                      setPaperSubjectId('');
+                    }}
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:border-[#0e0fed]"
                   >
                     {semesters.map((s) => (

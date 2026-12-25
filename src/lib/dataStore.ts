@@ -57,6 +57,139 @@ export const getExactStoragePath = (filePath?: string): string | null => {
   return key || null;
 };
 
+// ---------------------------------------------------------------------------
+// Database row types & pure helpers for matching existing Supabase rows
+// (exported for unit tests; never write the non-existent `paper_code` column).
+// ---------------------------------------------------------------------------
+export interface DbDepartmentRow {
+  id: string;
+  name: string;
+  slug: string;
+  code: string;
+  description?: string | null;
+  icon_name?: string | null;
+  created_at?: string;
+}
+
+export interface DbSubjectRow {
+  id: string;
+  department_id: string;
+  semester_id: string;
+  subject_name: string;
+  subject_code: string;
+  credits?: number | null;
+  category?: Subject['category'] | null;
+  elective_group?: string | null;
+  note?: string | null;
+  created_at?: string;
+}
+
+export interface DbAcademicYearRow {
+  id: string;
+  name: string;
+  year_number: number;
+}
+
+export interface DbSemesterRow {
+  id: string;
+  semester_number: number;
+  academic_year_id: string;
+  name: string;
+}
+
+const norm = (value?: string | null): string => (value || '').trim().toLowerCase();
+
+/** Build a Supabase `subjects` write payload using `subject_code` (never `paper_code`). */
+export const buildSubjectDbPayload = (
+  sub: Pick<Subject, 'departmentId' | 'semesterId' | 'subjectName' | 'subjectCode' | 'paperCode' | 'credits' | 'category' | 'electiveGroup' | 'note'>,
+  ids: { id?: string; departmentId: string; semesterId: string }
+): Record<string, any> => {
+  const payload: Record<string, any> = {
+    department_id: ids.departmentId,
+    semester_id: ids.semesterId,
+    subject_name: sub.subjectName.trim(),
+    subject_code: (sub.subjectCode || sub.paperCode || '').trim(),
+    credits: sub.credits ?? 4,
+    category: sub.category || 'Theory',
+    elective_group: sub.electiveGroup || null,
+    note: sub.note || null,
+  };
+  if (ids.id) payload.id = ids.id;
+  return payload;
+};
+
+/** Match a local Department against existing Supabase `departments` rows without creating duplicates. */
+export const matchExistingDepartmentRow = (
+  dept: Pick<Department, 'id' | 'slug' | 'code' | 'name'>,
+  dbRows: DbDepartmentRow[]
+): DbDepartmentRow | undefined => {
+  const candidateId = toDbId(dept.id);
+  const byId = dbRows.find((r) => r.id === dept.id || r.id === candidateId);
+  if (byId) return byId;
+
+  const targetSlug = norm(dept.slug);
+  if (targetSlug) {
+    const bySlug = dbRows.find((r) => norm(r.slug) === targetSlug);
+    if (bySlug) return bySlug;
+  }
+
+  const targetCode = norm(dept.code);
+  if (targetCode) {
+    const codeMatches = dbRows.filter((r) => norm(r.code) === targetCode);
+    if (codeMatches.length === 1) return codeMatches[0];
+  }
+
+  const targetName = norm(dept.name);
+  if (targetName) {
+    const byName = dbRows.find((r) => norm(r.name) === targetName);
+    if (byName) return byName;
+  }
+
+  return undefined;
+};
+
+/**
+ * Match a local Subject against existing Supabase `subjects` rows strictly within
+ * the resolved department (preserving department isolation and preventing duplicates).
+ */
+export const matchExistingSubjectRow = (
+  sub: Pick<Subject, 'id' | 'subjectCode' | 'subjectName'>,
+  resolvedDeptId: string,
+  resolvedSemId: string | undefined,
+  dbRows: DbSubjectRow[]
+): DbSubjectRow | undefined => {
+  const candidateId = toDbId(sub.id);
+  const byId = dbRows.find((r) => r.id === sub.id || r.id === candidateId);
+  if (byId) return byId;
+
+  const deptRows = dbRows.filter((r) => r.department_id === resolvedDeptId);
+  if (deptRows.length === 0) return undefined;
+
+  const targetCode = norm(sub.subjectCode);
+  const targetName = norm(sub.subjectName);
+
+  if (resolvedSemId) {
+    const semRows = deptRows.filter((r) => r.semester_id === resolvedSemId);
+    if (targetCode && targetName) {
+      const exact = semRows.find(
+        (r) => norm(r.subject_code) === targetCode && norm(r.subject_name) === targetName
+      );
+      if (exact) return exact;
+    }
+    if (targetCode) {
+      const codeMatches = semRows.filter((r) => norm(r.subject_code) === targetCode);
+      if (codeMatches.length === 1) return codeMatches[0];
+    }
+  }
+
+  if (targetCode) {
+    const deptCodeMatches = deptRows.filter((r) => norm(r.subject_code) === targetCode);
+    if (deptCodeMatches.length === 1) return deptCodeMatches[0];
+  }
+
+  return undefined;
+};
+
 export const INITIAL_ACADEMIC_YEARS: AcademicYear[] = [
   { id: 'year-1', name: '1st Year', yearNumber: 1 },
   { id: 'year-2', name: '2nd Year', yearNumber: 2 },
@@ -709,7 +842,11 @@ export class DataStore {
   private semesters: Semester[] = INITIAL_SEMESTERS;
   private isInitialized = false;
   private deletedStorageKeys = new Set<string>();
-  private dbIdAlias = new Map<string, string>(); // stable UUID -> built-in local id
+  private dbIdAlias = new Map<string, string>(); // DB UUID -> built-in local id (years, semesters, departments)
+  private yearDbIdMap = new Map<string, string>(); // local year id -> real Supabase UUID
+  private semDbIdMap = new Map<string, string>(); // local sem id -> real Supabase UUID
+  private deptDbIdMap = new Map<string, string>(); // local dept id -> real Supabase UUID
+  private subjectDbIdMap = new Map<string, string>(); // built-in local subject id -> real Supabase UUID
   private dbReadErrors: Record<string, string> = {}; // table -> last SELECT error
 
   private setReadError(table: string, error: { message: string } | null) {
@@ -729,11 +866,28 @@ export class DataStore {
     this.academicYears.forEach((y) => add(y.id));
     this.semesters.forEach((x) => add(x.id));
     this.departments.forEach((d) => add(d.id));
-    this.subjects.forEach((x) => add(x.id));
+    // Note: subjects intentionally keep their actual Supabase UUIDs as `subject.id`
+    // once synced so question_papers always reference the exact DB subject UUID.
   }
 
   private fromDbId(id: string): string {
     return this.dbIdAlias.get(id) ?? id;
+  }
+
+  private resolveYearDbId(id: string): string {
+    return this.yearDbIdMap.get(id) ?? toDbId(id);
+  }
+
+  private resolveSemDbId(id: string): string {
+    return this.semDbIdMap.get(id) ?? toDbId(id);
+  }
+
+  private resolveDeptDbId(id: string): string {
+    return this.deptDbIdMap.get(id) ?? toDbId(id);
+  }
+
+  private resolveSubjectDbId(id: string): string {
+    return this.subjectDbIdMap.get(id) ?? toDbId(id);
   }
 
   private dbFail(action: string, error: { message: string; code?: string }): Error {
@@ -749,46 +903,213 @@ export class DataStore {
     return new Error(`${action} failed: ${error.message}${hint}`);
   }
 
-  // Built-in departments/subjects only exist locally until needed; make sure they
-  // exist in the database before something references them (foreign keys).
-  private async ensureReferenceRows(departmentId: string, subjectId?: string): Promise<void> {
-    if (!isSupabaseConfigured() || !supabase) return;
-    const dept = this.departments.find((d) => d.id === departmentId);
-    if (dept && !isUuid(dept.id)) {
+  /** Sync UUID mappings for academic_years and semesters from Supabase (by year_number / semester_number). */
+  private async loadAcademicStructureAliases(): Promise<{
+    years: DbAcademicYearRow[];
+    semesters: DbSemesterRow[];
+  }> {
+    if (!isSupabaseConfigured() || !supabase) return { years: [], semesters: [] };
+
+    const [yearsRes, semsRes] = await Promise.all([
+      supabase.from('academic_years').select('id, name, year_number'),
+      supabase.from('semesters').select('id, semester_number, academic_year_id, name'),
+    ]);
+
+    const years = (yearsRes.data || []) as DbAcademicYearRow[];
+    const semesters = (semsRes.data || []) as DbSemesterRow[];
+
+    if (!yearsRes.error) {
+      years.forEach((row) => {
+        const local = this.academicYears.find((y) => y.yearNumber === row.year_number);
+        if (local) {
+          this.yearDbIdMap.set(local.id, row.id);
+          this.dbIdAlias.set(row.id, local.id);
+        }
+      });
+    }
+
+    if (!semsRes.error) {
+      semesters.forEach((row) => {
+        const local = this.semesters.find((s) => s.semesterNumber === row.semester_number);
+        if (local) {
+          this.semDbIdMap.set(local.id, row.id);
+          this.dbIdAlias.set(row.id, local.id);
+        }
+      });
+    }
+
+    return { years, semesters };
+  }
+
+  /**
+   * Resolve authoritative Supabase UUIDs for a paper/subject write.
+   * - When an existing Supabase subject UUID is selected, it is verified and reused directly
+   *   with zero inserts/upserts to `subjects` or `departments`.
+   * - When a built-in local department/subject is selected, existing Supabase rows are matched
+   *   first so no duplicate department or subject is created.
+   * - Only genuinely missing rows are created, using `subject_code` (never `paper_code`).
+   */
+  private async resolveReferenceRows(
+    departmentId: string,
+    semesterId?: string,
+    academicYearId?: string,
+    subjectId?: string
+  ): Promise<{
+    departmentId: string;
+    semesterId?: string;
+    academicYearId?: string;
+    subjectId?: string;
+    subjectCode?: string;
+    subjectName?: string;
+  }> {
+    if (!isSupabaseConfigured() || !supabase) {
+      const sub = subjectId ? this.subjects.find((s) => s.id === subjectId) : undefined;
+      return {
+        departmentId,
+        semesterId,
+        academicYearId,
+        subjectId,
+        subjectCode: sub?.subjectCode,
+        subjectName: sub?.subjectName,
+      };
+    }
+
+    const { semesters: dbSemesters } = await this.loadAcademicStructureAliases();
+
+    // 1. Fast path: an existing Supabase subject UUID was selected directly.
+    if (subjectId && isUuid(subjectId)) {
+      const { data: existingSub, error: subFetchErr } = await supabase
+        .from('subjects')
+        .select('id, department_id, semester_id, subject_code, subject_name')
+        .eq('id', subjectId)
+        .maybeSingle();
+      if (subFetchErr) throw this.dbFail('Verifying selected subject', subFetchErr);
+      if (!existingSub) {
+        throw new Error(
+          'The selected subject does not exist in Supabase anymore. Refresh the page and select an existing subject.'
+        );
+      }
+
+      const matchingSem = dbSemesters.find((s) => s.id === existingSub.semester_id);
+      const localYearId = academicYearId || (this.semesters.find((s) => s.id === this.fromDbId(existingSub.semester_id))?.academicYearId ?? '');
+      const resolvedYearId = matchingSem?.academic_year_id || (localYearId ? this.resolveYearDbId(localYearId) : undefined);
+
+      return {
+        departmentId: existingSub.department_id,
+        semesterId: existingSub.semester_id,
+        academicYearId: resolvedYearId,
+        subjectId: existingSub.id,
+        subjectCode: existingSub.subject_code,
+        subjectName: existingSub.subject_name,
+      };
+    }
+
+    // 2. Resolve department (reuse existing Supabase row whenever present)
+    const { data: dbDepts, error: deptFetchErr } = await supabase
+      .from('departments')
+      .select('id, name, slug, code, description, icon_name, created_at');
+    if (deptFetchErr) throw this.dbFail('Loading departments', deptFetchErr);
+
+    const localDept = this.departments.find((d) => d.id === departmentId);
+    let resolvedDeptId = this.resolveDeptDbId(departmentId);
+    const existingDept = localDept
+      ? matchExistingDepartmentRow(localDept, (dbDepts || []) as DbDepartmentRow[])
+      : (dbDepts || []).find((d) => d.id === resolvedDeptId);
+
+    if (existingDept) {
+      resolvedDeptId = existingDept.id;
+      if (localDept && !isUuid(localDept.id)) {
+        this.deptDbIdMap.set(localDept.id, existingDept.id);
+        this.dbIdAlias.set(existingDept.id, localDept.id);
+      }
+    } else if (localDept && !isUuid(localDept.id)) {
+      resolvedDeptId = toDbId(localDept.id);
       const { error } = await supabase.from('departments').upsert(
         {
-          id: toDbId(dept.id),
-          name: dept.name,
-          slug: dept.slug,
-          code: dept.code,
-          description: dept.description,
-          icon_name: dept.iconName,
+          id: resolvedDeptId,
+          name: localDept.name,
+          slug: localDept.slug,
+          code: localDept.code,
+          description: localDept.description,
+          icon_name: localDept.iconName,
         },
         { onConflict: 'id' }
       );
       if (error) throw this.dbFail('Saving department', error);
+      this.deptDbIdMap.set(localDept.id, resolvedDeptId);
+      this.dbIdAlias.set(resolvedDeptId, localDept.id);
     }
-    if (subjectId) {
-      const sub = this.subjects.find((x) => x.id === subjectId);
-      if (sub && !isUuid(sub.id)) {
-        const { error } = await supabase.from('subjects').upsert(
-          {
-            id: toDbId(sub.id),
-            department_id: toDbId(sub.departmentId),
-            semester_id: toDbId(sub.semesterId),
-            subject_name: sub.subjectName,
-            subject_code: sub.subjectCode,
-            credits: sub.credits || 4,
-            category: sub.category || 'Theory',
-            elective_group: sub.electiveGroup || null,
-            note: sub.note || null,
-            paper_code: sub.paperCode || null,
-          },
-          { onConflict: 'id' }
-        );
-        if (error) throw this.dbFail('Saving subject', error);
+
+    // 3. Resolve semester & academic year UUIDs
+    const resolvedSemId = semesterId ? this.resolveSemDbId(semesterId) : undefined;
+    const matchedDbSem = resolvedSemId ? dbSemesters.find((s) => s.id === resolvedSemId) : undefined;
+    const localSem = semesterId ? this.semesters.find((s) => s.id === semesterId) : undefined;
+    const resolvedYearId =
+      matchedDbSem?.academic_year_id ||
+      (localSem ? this.resolveYearDbId(localSem.academicYearId) : academicYearId ? this.resolveYearDbId(academicYearId) : undefined);
+
+    if (!subjectId) {
+      return {
+        departmentId: resolvedDeptId,
+        semesterId: resolvedSemId,
+        academicYearId: resolvedYearId,
+      };
+    }
+
+    // 4. Resolve non-UUID built-in subject against existing Supabase rows before inserting anything.
+    const localSub = this.subjects.find((x) => x.id === subjectId);
+    const { data: dbSubs, error: subsFetchErr } = await supabase
+      .from('subjects')
+      .select('id, department_id, semester_id, subject_code, subject_name')
+      .eq('department_id', resolvedDeptId);
+    if (subsFetchErr) throw this.dbFail('Checking existing subjects', subsFetchErr);
+
+    const existingSub = localSub
+      ? matchExistingSubjectRow(localSub, resolvedDeptId, resolvedSemId, (dbSubs || []) as DbSubjectRow[])
+      : undefined;
+
+    if (existingSub) {
+      if (localSub && !isUuid(localSub.id)) {
+        this.subjectDbIdMap.set(localSub.id, existingSub.id);
       }
+      const subSem = dbSemesters.find((s) => s.id === existingSub.semester_id);
+      return {
+        departmentId: existingSub.department_id,
+        semesterId: existingSub.semester_id,
+        academicYearId: subSem?.academic_year_id || resolvedYearId,
+        subjectId: existingSub.id,
+        subjectCode: existingSub.subject_code,
+        subjectName: existingSub.subject_name,
+      };
     }
+
+    if (!localSub) {
+      throw new Error('The selected subject could not be found. Refresh the page and try again.');
+    }
+
+    // 5. Truly absent from Supabase: insert once using `subject_code` (never `paper_code`).
+    const subSemId = this.resolveSemDbId(localSub.semesterId);
+    const insertPayload = buildSubjectDbPayload(localSub, {
+      id: toDbId(localSub.id),
+      departmentId: resolvedDeptId,
+      semesterId: subSemId,
+    });
+    const { data: insertedSub, error: subInsertErr } = await supabase
+      .from('subjects')
+      .insert(insertPayload)
+      .select('id, department_id, semester_id, subject_code, subject_name')
+      .single();
+    if (subInsertErr) throw this.dbFail('Saving subject', subInsertErr);
+
+    const insertedSem = dbSemesters.find((s) => s.id === insertedSub.semester_id);
+    return {
+      departmentId: insertedSub.department_id,
+      semesterId: insertedSub.semester_id,
+      academicYearId: insertedSem?.academic_year_id || resolvedYearId,
+      subjectId: insertedSub.id,
+      subjectCode: insertedSub.subject_code,
+      subjectName: insertedSub.subject_name,
+    };
   }
 
   /** True if any question_papers row (optionally excluding one id) points at this Storage object. */
@@ -827,6 +1148,24 @@ export class DataStore {
       return { status: 'failed', reason: 'Storage did not allow the delete (check the Storage delete policy for the admin)' };
     }
     return { status: 'absent' };
+  }
+
+  /**
+   * Remove a PDF that the current upload/edit attempt JUST uploaded when the database save failed.
+   * Checks both raw and URL-encoded `file_path` references and verifies actual Storage deletion
+   * (catching silent RLS delete blocks).
+   */
+  async cleanupUploadedPdf(path: string): Promise<'removed' | 'kept' | 'unverified' | 'failed'> {
+    if (!supabase) return 'unverified';
+    try {
+      const inUse = await this.isStorageObjectReferenced(path);
+      if (inUse) return 'kept';
+      const result = await this.removeStorageObject(path);
+      if (result.status === 'removed' || result.status === 'absent') return 'removed';
+      return 'failed';
+    } catch {
+      return 'unverified';
+    }
   }
 
   constructor() {
@@ -1064,25 +1403,39 @@ export class DataStore {
   async getDepartments(): Promise<Department[]> {
     this.registerAliases();
     if (isSupabaseConfigured() && supabase) {
+      await this.loadAcademicStructureAliases();
       const { data, error } = await supabase.from('departments').select('*').order('name');
       if (error) {
         console.error('Supabase departments fetch failed:', error);
         this.setReadError('departments', error);
       } else if (data) {
         this.setReadError('departments', null);
-        const fromDb: Department[] = data.map((d) => ({
-          id: this.fromDbId(d.id),
-          name: d.name,
-          slug: d.slug,
-          code: d.code,
-          description: d.description || '',
-          iconName: d.icon_name || 'GraduationCap',
-          createdAt: d.created_at,
-        }));
-        // Built-in departments stay (database version wins if it was edited);
+        const builtIns = this.departments.filter((d) => !isUuid(d.id));
+        const matchedBuiltInIds = new Set<string>();
+        const fromDb: Department[] = (data as DbDepartmentRow[]).map((d) => {
+          const matchedBuiltIn =
+            builtIns.find((b) => this.fromDbId(d.id) === b.id) ||
+            builtIns.find((b) => !matchedBuiltInIds.has(b.id) && matchExistingDepartmentRow(b, [d]));
+          const localId = matchedBuiltIn ? matchedBuiltIn.id : this.fromDbId(d.id);
+          if (matchedBuiltIn) {
+            matchedBuiltInIds.add(matchedBuiltIn.id);
+            this.deptDbIdMap.set(matchedBuiltIn.id, d.id);
+            this.dbIdAlias.set(d.id, matchedBuiltIn.id);
+          }
+          return {
+            id: localId,
+            name: d.name,
+            slug: d.slug,
+            code: d.code,
+            description: d.description || '',
+            iconName: d.icon_name || 'GraduationCap',
+            createdAt: d.created_at || new Date().toISOString(),
+          };
+        });
+        // Built-in departments stay (database version wins if it exists/was edited);
         // admin-created departments come ONLY from the database.
         const dbMap = new Map(fromDb.map((d) => [d.id, d]));
-        const merged = this.departments.filter((d) => !isUuid(d.id)).map((d) => dbMap.get(d.id) ?? d);
+        const merged = builtIns.map((d) => dbMap.get(d.id) ?? d);
         fromDb.forEach((d) => {
           if (!merged.some((m) => m.id === d.id)) merged.push(d);
         });
@@ -1138,10 +1491,11 @@ export class DataStore {
     };
 
     if (isSupabaseConfigured() && supabase) {
+      const dbId = this.resolveDeptDbId(id);
       // upsert so built-in departments (not yet in the database) are saved too
       const { error } = await supabase.from('departments').upsert(
         {
-          id: toDbId(id),
+          id: dbId,
           name: updated.name,
           slug: updated.slug,
           code: updated.code,
@@ -1161,7 +1515,8 @@ export class DataStore {
 
   async deleteDepartment(id: string): Promise<boolean> {
     if (isSupabaseConfigured() && supabase) {
-      const { data, error } = await supabase.from('departments').delete().eq('id', toDbId(id)).select('id');
+      const dbId = this.resolveDeptDbId(id);
+      const { data, error } = await supabase.from('departments').delete().eq('id', dbId).select('id');
       if (error) throw this.dbFail('Deleting department', error);
       if (isUuid(id) && (!data || data.length === 0)) {
         throw new Error('Deleting department failed: nothing was deleted (not logged in as admin, or blocked by RLS).');
@@ -1192,6 +1547,7 @@ export class DataStore {
   private async loadSubjectsFromDb(): Promise<void> {
     if (!isSupabaseConfigured() || !supabase) return;
     this.registerAliases();
+    await this.loadAcademicStructureAliases();
     const { data, error } = await supabase.from('subjects').select('*');
     if (error) {
       console.error('Supabase subjects fetch failed:', error);
@@ -1201,17 +1557,46 @@ export class DataStore {
     this.setReadError('subjects', null);
     if (!data) return;
 
-    const fromDb: Subject[] = data.map((row) => {
+    const existingBuiltIns = this.subjects.filter((x) => !isUuid(x.id));
+    const replacedLocalIds = new Set<string>();
+    const fromDb: Subject[] = (data as DbSubjectRow[]).map((row) => {
+      const departmentId = this.fromDbId(row.department_id);
       const semesterId = this.fromDbId(row.semester_id);
       const sem = this.semesters.find((x) => x.id === semesterId);
+
+      // Match against built-in local subject so we replace it with the real Supabase UUID
+      // instead of showing a duplicate entry in the dropdown.
+      const matchedLocal =
+        existingBuiltIns.find((b) => toDbId(b.id) === row.id) ||
+        existingBuiltIns.find(
+          (b) =>
+            !replacedLocalIds.has(b.id) &&
+            b.departmentId === departmentId &&
+            b.semesterId === semesterId &&
+            norm(b.subjectCode) === norm(row.subject_code) &&
+            norm(b.subjectName) === norm(row.subject_name)
+        ) ||
+        existingBuiltIns.find(
+          (b) =>
+            !replacedLocalIds.has(b.id) &&
+            b.departmentId === departmentId &&
+            b.semesterId === semesterId &&
+            norm(b.subjectCode) === norm(row.subject_code)
+        );
+
+      if (matchedLocal) {
+        replacedLocalIds.add(matchedLocal.id);
+        this.subjectDbIdMap.set(matchedLocal.id, row.id);
+      }
+
       return {
-        id: this.fromDbId(row.id),
-        departmentId: this.fromDbId(row.department_id),
+        id: row.id, // Always preserve the actual Supabase UUID
+        departmentId,
         semesterId,
         academicYearId: sem?.academicYearId,
         subjectName: row.subject_name,
         subjectCode: row.subject_code,
-        paperCode: row.paper_code || undefined,
+        paperCode: matchedLocal?.paperCode,
         credits: row.credits ?? 4,
         category: row.category || 'Theory',
         electiveGroup: row.elective_group || undefined,
@@ -1220,8 +1605,7 @@ export class DataStore {
       };
     });
 
-    const dbMap = new Map(fromDb.map((x) => [x.id, x]));
-    const merged = this.subjects.filter((x) => !isUuid(x.id)).map((x) => dbMap.get(x.id) ?? x);
+    const merged: Subject[] = existingBuiltIns.filter((x) => !replacedLocalIds.has(x.id));
     fromDb.forEach((x) => {
       if (!merged.some((m) => m.id === x.id)) merged.push(x);
     });
@@ -1250,19 +1634,13 @@ export class DataStore {
     };
 
     if (isSupabaseConfigured() && supabase) {
-      await this.ensureReferenceRows(newSub.departmentId);
-      const { error } = await supabase.from('subjects').insert({
+      const resolved = await this.resolveReferenceRows(newSub.departmentId, newSub.semesterId);
+      const payload = buildSubjectDbPayload(newSub, {
         id: newSub.id,
-        department_id: toDbId(newSub.departmentId),
-        semester_id: toDbId(newSub.semesterId),
-        subject_name: newSub.subjectName,
-        subject_code: newSub.subjectCode,
-        credits: newSub.credits || 4,
-        category: newSub.category || 'Theory',
-        elective_group: newSub.electiveGroup || null,
-        note: newSub.note || null,
-        paper_code: newSub.paperCode || null,
+        departmentId: resolved.departmentId,
+        semesterId: resolved.semesterId || this.resolveSemDbId(newSub.semesterId),
       });
+      const { error } = await supabase.from('subjects').insert(payload);
       if (error) throw this.dbFail('Creating subject', error);
     }
 
@@ -1279,23 +1657,16 @@ export class DataStore {
     const updated = { ...this.subjects[index], ...updates };
 
     if (isSupabaseConfigured() && supabase) {
-      await this.ensureReferenceRows(updated.departmentId);
-      const { error } = await supabase.from('subjects').upsert(
-        {
-          id: toDbId(id),
-          subject_name: updated.subjectName,
-          subject_code: updated.subjectCode,
-          department_id: toDbId(updated.departmentId),
-          semester_id: toDbId(updated.semesterId),
-          credits: updated.credits,
-          category: updated.category,
-          elective_group: updated.electiveGroup,
-          note: updated.note,
-          paper_code: updated.paperCode,
-        },
-        { onConflict: 'id' }
-      );
+      const resolved = await this.resolveReferenceRows(updated.departmentId, updated.semesterId);
+      const dbSubjectId = this.resolveSubjectDbId(id);
+      const payload = buildSubjectDbPayload(updated, {
+        id: dbSubjectId,
+        departmentId: resolved.departmentId,
+        semesterId: resolved.semesterId || this.resolveSemDbId(updated.semesterId),
+      });
+      const { error } = await supabase.from('subjects').upsert(payload, { onConflict: 'id' });
       if (error) throw this.dbFail('Updating subject', error);
+      updated.id = dbSubjectId;
     }
 
     this.subjects[index] = updated;
@@ -1306,9 +1677,10 @@ export class DataStore {
 
   async deleteSubject(id: string): Promise<boolean> {
     if (isSupabaseConfigured() && supabase) {
-      const { data, error } = await supabase.from('subjects').delete().eq('id', toDbId(id)).select('id');
+      const dbSubjectId = this.resolveSubjectDbId(id);
+      const { data, error } = await supabase.from('subjects').delete().eq('id', dbSubjectId).select('id');
       if (error) throw this.dbFail('Deleting subject', error);
-      if (isUuid(id) && (!data || data.length === 0)) {
+      if (isUuid(dbSubjectId) && (!data || data.length === 0)) {
         throw new Error('Deleting subject failed: nothing was deleted (not logged in as admin, or blocked by RLS).');
       }
     }
@@ -1599,21 +1971,37 @@ export class DataStore {
   }
 
   async addQuestionPaper(paper: Omit<QuestionPaper, 'id' | 'uploadedAt' | 'downloadCount'>): Promise<QuestionPaper> {
-    // Make sure the department/subject rows this paper points to exist in the database
-    // BEFORE touching local state, so a failure leaves nothing half-saved.
-    await this.ensureReferenceRows(paper.departmentId, paper.subjectId);
+    // Resolve authoritative Supabase UUIDs for department, semester, academic year, and subject
+    // BEFORE touching local state, so a failure leaves nothing half-saved and existing subjects
+    // are reused by their actual UUID instead of duplicated.
+    const resolved = await this.resolveReferenceRows(
+      paper.departmentId,
+      paper.semesterId,
+      paper.academicYearId,
+      paper.subjectId
+    );
     const papersBackup = [...this.papers];
     const resolvedPath = resolvePdfUrl(paper.filePath);
-    
+
+    const dbDeptId = resolved.departmentId;
+    const dbSemId = resolved.semesterId || this.resolveSemDbId(paper.semesterId);
+    const dbYearId = resolved.academicYearId || this.resolveYearDbId(paper.academicYearId);
+    const dbSubjectId = resolved.subjectId || this.resolveSubjectDbId(paper.subjectId);
+
+    const localDeptId = this.fromDbId(dbDeptId);
+    const localSemId = this.fromDbId(dbSemId);
+    const localYearId = this.fromDbId(dbYearId);
+
     // Lookup target subject to ensure subjectCode and subjectName match
-    const targetSub = this.subjects.find((s) => s.id === paper.subjectId);
-    const subCode = targetSub?.subjectCode || paper.subjectCode;
+    const targetSub = this.subjects.find((s) => s.id === dbSubjectId) || this.subjects.find((s) => s.id === paper.subjectId);
+    const subCode = resolved.subjectCode || targetSub?.subjectCode || paper.subjectCode;
+    const subName = resolved.subjectName || targetSub?.subjectName || paper.subjectName;
 
     // Canonical composite key for strict idempotency
     const targetCompKey = getPaperCompositeKey({
-      departmentId: paper.departmentId,
-      semesterId: paper.semesterId,
-      subjectId: paper.subjectId,
+      departmentId: localDeptId,
+      semesterId: localSemId,
+      subjectId: dbSubjectId,
       subjectCode: subCode,
       examinationYear: paper.examinationYear,
       examinationType: paper.examinationType,
@@ -1640,23 +2028,31 @@ export class DataStore {
       finalPaper = {
         ...existing,
         ...paper,
+        departmentId: localDeptId,
+        semesterId: localSemId,
+        academicYearId: localYearId,
+        subjectId: dbSubjectId,
         filePath: resolvedPath,
         id: existing.id,
         uploadedAt: new Date().toISOString(),
         subjectCode: subCode,
-        subjectName: targetSub?.subjectName || paper.subjectName,
+        subjectName: subName,
       };
       this.papers[existingIndex] = finalPaper;
     } else {
       // New paper record uniquely scoped to this department
       finalPaper = {
         ...paper,
+        departmentId: localDeptId,
+        semesterId: localSemId,
+        academicYearId: localYearId,
+        subjectId: dbSubjectId,
         filePath: resolvedPath,
         id: newId(),
         uploadedAt: new Date().toISOString(),
         downloadCount: 0,
         subjectCode: subCode,
-        subjectName: targetSub?.subjectName || paper.subjectName,
+        subjectName: subName,
       };
       this.papers.unshift(finalPaper);
     }
@@ -1664,20 +2060,13 @@ export class DataStore {
     // Always enforce deduplication in memory
     this.papers = deduplicateQuestionPapers(this.papers);
 
-    // Un-tombstone new keys if this file was re-uploaded
-    const newKeys = getStorageKeysForPaper(finalPaper);
-    newKeys.forEach((k) => this.deletedStorageKeys.delete(k));
-    if (finalPaper.filePath) this.deletedStorageKeys.delete(finalPaper.filePath);
-    if (finalPaper.fileName) this.deletedStorageKeys.delete(finalPaper.fileName);
-    this.saveDeletedKeys();
-
     if (isSupabaseConfigured() && supabase) {
       try {
         const payload: Record<string, any> = {
-          department_id: toDbId(finalPaper.departmentId),
-          subject_id: toDbId(finalPaper.subjectId),
-          academic_year_id: toDbId(finalPaper.academicYearId),
-          semester_id: toDbId(finalPaper.semesterId),
+          department_id: dbDeptId,
+          subject_id: dbSubjectId,
+          academic_year_id: dbYearId,
+          semester_id: dbSemId,
           examination_year: finalPaper.examinationYear,
           examination_type: finalPaper.examinationType,
           file_path: resolvedPath,
@@ -1693,6 +2082,7 @@ export class DataStore {
           .from('question_papers')
           .select('id')
           .eq('department_id', payload.department_id)
+          .eq('academic_year_id', payload.academic_year_id)
           .eq('semester_id', payload.semester_id)
           .eq('subject_id', payload.subject_id)
           .eq('examination_year', finalPaper.examinationYear)
@@ -1733,6 +2123,13 @@ export class DataStore {
         throw err;
       }
     }
+
+    // Un-tombstone new keys only after the database write succeeded
+    const newKeys = getStorageKeysForPaper(finalPaper);
+    newKeys.forEach((k) => this.deletedStorageKeys.delete(k));
+    if (finalPaper.filePath) this.deletedStorageKeys.delete(finalPaper.filePath);
+    if (finalPaper.fileName) this.deletedStorageKeys.delete(finalPaper.fileName);
+    this.saveDeletedKeys();
 
     this.papers = deduplicateQuestionPapers(this.papers);
     this.saveToStorage();
@@ -1809,7 +2206,7 @@ export class DataStore {
 
     if (isSupabaseConfigured() && supabase) {
       // CRITICAL: strictly isolate by the paper's UUID AND its department.
-      const dbDeptId = toDbId(target.departmentId);
+      const dbDeptId = this.resolveDeptDbId(target.departmentId);
 
       // 1. DATABASE FIRST: delete only this record, then verify it is really gone.
       if (isUuid(target.id)) {
